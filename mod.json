@@ -1,15 +1,40 @@
 {
   "geode": "5.11.2",
-  "gd": { "win": "2.2081" },
+  "gd": {
+    "win": "2.2081"
+  },
   "id": "adaptivecoach.training",
   "name": "Adaptive Coach",
-  "version": "v0.1.0",
+  "version": "v0.2.0",
   "developer": "Adaptive Coach",
-  "description": "Local adaptive death analysis and forced StartPos practice for classic levels.",
+  "description": "Adaptive practice coach with mandatory cross-level drills and consistency-based graduation.",
   "settings": {
-    "enabled": { "name": "Enable coach", "type": "bool", "default": true },
-    "force-training": { "name": "Force training on linked copies", "type": "bool", "default": true },
-    "attempts-between-drills": { "name": "Free attempts between drills", "type": "int", "default": 10, "min": 3, "max": 50 },
-    "show-hud": { "name": "Show coach HUD", "type": "bool", "default": true }
+    "enabled": {
+      "name": "Enable coach",
+      "type": "bool",
+      "default": true
+    },
+    "force-training": {
+      "name": "Force training from main and linked copies",
+      "type": "bool",
+      "default": true
+    },
+    "attempts-between-drills": {
+      "name": "Deaths between drill checks",
+      "type": "int",
+      "default": 10,
+      "min": 3,
+      "max": 50
+    },
+    "show-hud": {
+      "name": "Show coach HUD",
+      "type": "bool",
+      "default": true
+    },
+    "show-main-hud": {
+      "name": "Show HUD in original level",
+      "type": "bool",
+      "default": false
+    }
   }
 }

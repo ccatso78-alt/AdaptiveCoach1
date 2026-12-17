@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <iomanip>
+#include <deque>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -41,7 +42,7 @@ inline std::vector<Hotspot> hotspots(Stats const& s) {
     std::sort(out.begin(),out.end(),[](auto const& a,auto const& b){return a.score>b.score;});
     return out;
 }
-struct Target { std::string start; double from=0, goal=0; int hotspot=0; int required=3; };
+struct Target { std::string start; double from=0, goal=0; int hotspot=0; int required=4; int window=6; int streakRequired=2; };
 inline std::optional<Target> choose(Stats const& stats,std::vector<Start> const& starts) {
     for(auto const& h:hotspots(stats)) {
         Start const* best=nullptr;
@@ -49,29 +50,47 @@ inline std::optional<Target> choose(Stats const& stats,std::vector<Start> const&
         // Exemptions are evaluated AFTER mapping so they cannot be bypassed by an earlier start.
         for(auto const& s:starts) if(s.percent<=h.bin+0.05 && h.bin-s.percent<=18 && (!best || s.percent>best->percent)) best=&s;
         if(!best || best->exempt) continue;
-        return Target{best->id,best->percent,std::min(100.0,h.bin+5.0),h.bin,h.risk>=0.55?4:3};
+        // Add run-out beyond the hotspot. Late-level drills train finishing under pressure.
+        double goal=h.bin>=85?100.:std::min(100.,std::max(h.bin+8.,best->percent+12.));
+        bool severe=h.risk>=0.55;
+        return Target{best->id,best->percent,goal,h.bin,severe?5:4,severe?7:6,severe?3:2};
     }
     return {};
 }
 struct Drill {
     std::optional<Target> target;
-    int successes=0, attempts=0;
+    int successes=0, attempts=0, streak=0;
     bool counted=false;
-    void begin(Target t) { target=std::move(t); successes=attempts=0; counted=false; }
+    std::deque<bool> recent;
+    void begin(Target t) { target=std::move(t); successes=attempts=streak=0; counted=false; recent.clear(); }
     void resetAttempt(){ counted=false; }
+    bool outcome(bool passed) {
+        if(!target||counted)return false;
+        counted=true; ++attempts; streak=passed?streak+1:0;
+        recent.push_back(passed);
+        while(int(recent.size())>target->window)recent.pop_front();
+        successes=int(std::count(recent.begin(),recent.end(),true));
+        if(int(recent.size())>=target->window && successes>=target->required && streak>=target->streakRequired){target.reset();return true;}
+        return false;
+    }
     bool observe(std::string const& id,double progress) {
         if(!target || counted || id!=target->start || progress<target->goal) return false;
-        counted=true; ++successes;
-        if(successes>=target->required) { target.reset(); return true; }
-        return false;
+        return outcome(true);
     }
     bool finish(std::string const& id) {
         if(!target || id!=target->start) return false;
-        ++attempts;
-        if(attempts>=40) { target.reset(); return true; }
-        return false;
+        return outcome(false);
     }
-    void cancel(){target.reset();}
+    void cancel(){target.reset();recent.clear();successes=attempts=streak=0;counted=false;}
+};
+// A lock belongs to a linked pair, not to a scene. Quitting a level cannot reset it.
+struct Session {
+    Drill drill;
+    std::string drillCopy;
+    int mainAttempts=0,copyAttempts=0;
+    bool suppressed=false,returnMain=false;
+    void begin(std::string copy,Target target){drillCopy=std::move(copy);drill.begin(std::move(target));mainAttempts=copyAttempts=0;returnMain=false;}
+    void cancel(){drill.cancel();drillCopy.clear();mainAttempts=copyAttempts=0;returnMain=false;}
 };
 struct Group { std::string name; Stats stats; };
 struct Store {

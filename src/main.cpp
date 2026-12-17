@@ -1,6 +1,9 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/binding/GJGameLoadingLayer.hpp>
+#include <Geode/binding/LocalLevelManager.hpp>
+#include <Geode/binding/GameLevelManager.hpp>
 #include "Coach.hpp"
 #include <cstdint>
 #include <string_view>
@@ -18,6 +21,20 @@ std::string identity(GJGameLevel* l){
     return fmt::format("{:016x}",hash);
 }
 std::string spid(StartPosObject* p){if(!p)return "zero";return fmt::format("{}:{}",std::llround(p->getPositionX()*10),std::llround(p->getPositionY()*10));}
+std::map<std::string,coach::Session>& sessions(){static std::map<std::string,coach::Session> v;return v;}
+// Retain the real online object, never synthesize a new original or edit level data.
+std::map<std::string,Ref<GJGameLevel>>& originals(){static std::map<std::string,Ref<GJGameLevel>> v;return v;}
+GJGameLevel* localCopy(std::string const& key){
+    auto* manager=LocalLevelManager::sharedState();auto* levels=manager?manager->m_localLevels:nullptr;
+    if(levels)for(unsigned i=0;i<levels->count();++i){auto* l=static_cast<GJGameLevel*>(levels->objectAtIndex(i));if(l&&identity(l)==key)return l;}
+    return nullptr;
+}
+GJGameLevel* original(std::string const& key){
+    auto it=originals().find(key);if(it!=originals().end()&&it->second.data()&&identity(it->second.data())==key)return it->second.data();
+    auto id=Mod::get()->getSavedValue<int>("original-id-"+key);
+    if(id>0){auto* l=GameLevelManager::sharedState()->getSavedLevel(id);if(l&&identity(l)==key)return l;}
+    return nullptr;
+}
 void alert(char const* title,std::string const& text){FLAlertLayer::create(title,text,"OK")->show();}
 }
 class $modify(CoachPlay,PlayLayer){
@@ -25,128 +42,177 @@ public:
     struct Fields {
         std::string key,name,attemptStart;
         std::vector<StartPosObject*> objects;
-        coach::Drill drill;
-        bool ready=false, tracking=false, ended=false, resetting=false, autoSuppressed=false, pending=false;
-        double from=0, furthest=0;
-        int freeAttempts=0;
+        bool ready=false,tracking=false,ended=false,resetting=false,transition=false,armed=false;
+        double from=0,furthest=0;
         CCLabelBMFont* hud=nullptr;
         std::string lastHud;
     };
-    bool classic(){return m_levelSettings && !m_levelSettings->m_platformerMode;}
+    bool classic(){return m_levelSettings&&!m_levelSettings->m_platformerMode;}
     double percent(){auto p=double(getCurrentPercent());return std::isfinite(p)?std::clamp(p,0.,100.):0.;}
-    coach::Group& group(){auto& g=db().groups[db().groupKey(m_fields->key)];if(g.name.empty())g.name=m_fields->name;return g;}
+    std::string mainKey(){return db().groupKey(m_fields->key);}
+    coach::Group& group(){auto& g=db().groups[mainKey()];if(g.name.empty())g.name=m_fields->name;return g;}
+    coach::Session& session(){return sessions()[mainKey()];}
     bool copy(){return db().isCopy(m_fields->key);}
+    bool linkedMain(){if(copy())return false;for(auto const& [k,v]:db().links)if(v==m_fields->key)return true;return false;}
     StartPosObject* findStart(std::string const& id){for(auto* p:m_fields->objects)if(spid(p)==id)return p;return nullptr;}
-    std::vector<coach::Start> available(){
-        std::vector<coach::Start> out;auto& known=db().starts[m_fields->key];
-        for(auto* p:m_fields->objects){auto it=known.find(spid(p));if(it!=known.end())out.push_back(it->second);}
+    std::vector<coach::Start> available(std::string const& key){
+        std::vector<coach::Start> out;auto it=db().starts.find(key);if(it==db().starts.end())return out;
+        for(auto const& [id,s]:it->second)if(key!=m_fields->key||findStart(id))out.push_back(s);
         return out;
     }
-    std::optional<coach::Target> recommendation(){return coach::choose(group().stats,available());}
-    bool queueTraining(){
-        if(!m_fields->ready||!classic()||!copy()||m_isPracticeMode||!forceEnabled()||m_fields->drill.target)return false;
-        auto t=recommendation();if(!t)return false;
-        m_fields->drill.begin(*t);m_fields->pending=true;m_fields->freeAttempts=0;return true;
+    // Find a real, accessible local copy; never redirect to an arbitrary level.
+    std::optional<std::pair<std::string,coach::Target>> recommendation(){
+        if(copy()){if(auto t=coach::choose(group().stats,available(m_fields->key)))return std::pair{m_fields->key,*t};return {};}
+        for(auto const& [key,main]:db().links)if(main==m_fields->key&&localCopy(key)){
+            if(auto t=coach::choose(group().stats,available(key)))return std::pair{key,*t};
+        }return {};
     }
-    void cancelDrill(){m_fields->drill.cancel();m_fields->pending=false;m_fields->freeAttempts=0;}
+    bool queueTraining(){
+        auto f=m_fields.self();auto& r=session();
+        if(!f->ready||!classic()||(!copy()&&!linkedMain())||m_isPracticeMode||!forceEnabled()||r.drill.target||r.returnMain)return false;
+        auto t=recommendation();if(!t)return false;
+        // Return to the exact original must be possible before starting a forced drill.
+        if(!original(mainKey()))return false;
+        r.begin(t->first,t->second);f->armed=false;return true;
+    }
+    void cancelDrill(){session().cancel();m_fields->armed=false;}
+    bool lockedHere(){auto& r=session();return r.drill.target&&r.drillCopy==m_fields->key&&copy();}
+    // Defer scene changes out of the gameplay callback. Use GD's loading transition so
+    // the old game layer can unload before the next PlayLayer is constructed.
+    bool go(GJGameLevel* dest){
+        auto f=m_fields.self();if(!dest||f->transition)return false;
+        Ref<GJGameLevel> keep=dest;Ref<PlayLayer> source=static_cast<PlayLayer*>(this);
+        f->transition=true;
+        Loader::get()->queueInMainThread([source,keep](){
+            if(PlayLayer::get()!=source.data())return;
+            auto* c=static_cast<CoachPlay*>(source.data());
+            if(!forceEnabled()||c->m_isPracticeMode||(!c->session().drill.target&&!c->session().returnMain)){c->m_fields->transition=false;return;}
+            GJGameLoadingLayer::transitionToLoadingLayer(keep.data(),false);
+        });return true;
+    }
+    bool route(){
+        auto f=m_fields.self();auto& r=session();if(f->transition)return true;
+        if(!forceEnabled()||m_isPracticeMode)return false;
+        if(r.returnMain){
+            if(!copy()){r.cancel();return false;}
+            if(auto* l=original(mainKey()))return go(l);
+            r.cancel();alert("Coach: return unavailable","Open your original level manually. The drill has ended.");return false;
+        }
+        if(r.drill.target&&r.drillCopy!=f->key){
+            if(auto* l=localCopy(r.drillCopy))return go(l);
+            r.cancel();alert("Coach: copy unavailable","The linked copy may have changed. Relink it to restore drills.");
+        }return false;
+    }
+    bool completedDrill(){
+        auto& r=session();r.returnMain=true;r.mainAttempts=r.copyAttempts=0;m_fields->armed=false;
+        return route();
+    }
     void addObject(GameObject* obj){PlayLayer::addObject(obj);if(obj&&obj->m_objectID==31)m_fields->objects.push_back(static_cast<StartPosObject*>(obj));}
     void setupHasCompleted(){
-        PlayLayer::setupHasCompleted();auto f=m_fields.self();
-        if(!m_level||!classic())return;
+        PlayLayer::setupHasCompleted();auto f=m_fields.self();if(!m_level||!classic())return;
         f->key=identity(m_level);f->name=m_level->m_levelName.c_str();f->ready=true;
+        if(linkedMain()||db().selectedMain==f->key){originals()[f->key]=m_level;Mod::get()->setSavedValue("original-id-"+f->key,m_level->m_levelID.value());}
         f->hud=CCLabelBMFont::create("", "bigFont.fnt");f->hud->setScale(.28f);f->hud->setAnchorPoint({0,1});
         auto win=CCDirector::get()->getWinSize();f->hud->setPosition({5,win.height-25});f->hud->setID("adaptive-coach-hud"_spr);
-        auto* parent=m_uiLayer?static_cast<CCNode*>(m_uiLayer):static_cast<CCNode*>(this);parent->addChild(f->hud,100);
-        group();
+        auto* parent=m_uiLayer?static_cast<CCNode*>(m_uiLayer):static_cast<CCNode*>(this);parent->addChild(f->hud,100);group();
+        // A completed drill arriving at its main is released before the first attempt.
+        if(!copy()&&session().returnMain)session().cancel();
+    }
+    void deferReset(){
+        auto f=m_fields.self();if(f->transition)return;f->transition=true;
+        Ref<PlayLayer> source=static_cast<PlayLayer*>(this);
+        Loader::get()->queueInMainThread([source](){if(PlayLayer::get()!=source.data())return;auto* c=static_cast<CoachPlay*>(source.data());c->m_fields->transition=false;source.data()->resetLevel();});
     }
     void resetLevel(){
-        auto f=m_fields.self();if(f->resetting){PlayLayer::resetLevel();return;}
-        f->resetting=true;
-        bool changedStart=false;
+        auto f=m_fields.self();if(f->transition)return;if(f->resetting){PlayLayer::resetLevel();return;}
+        f->resetting=true;bool changedStart=false;
         if(f->ready){
-            // Record completed portions of voluntarily restarted drill runs, without inventing a death.
-            if(f->tracking&&!f->ended&&enabled()&&!m_isPracticeMode&&copy()&&f->furthest>=f->from+1.){
-                group().stats.record(f->from,f->furthest,false,true);save();
+            auto& r=session();
+            if(!forceEnabled()){cancelDrill();}
+            if(!m_isPracticeMode&&lockedHere()&&f->armed&&f->tracking&&!f->ended&&!r.drill.counted){
+                // A manual restart is a failed repetition, not a fabricated death.
+                r.drill.finish(r.drill.target->start);
             }
-            if(!forceEnabled()||m_isPracticeMode||!copy()) {if(f->drill.target)cancelDrill();}
-            if(auto const& t=f->drill.target){
-                auto* p=findStart(t->start);auto& known=db().starts[f->key];
-                auto it=known.find(t->start);
-                if(!p||it==known.end()||it->second.exempt)cancelDrill();
-                else if(m_startPosObject!=p){
-                    // Only real, existing StartPos objects on an explicitly linked copy.
-                    // Never move a player directly or modify a normal level.
-                    m_isTestMode=true;setStartPosObject(p);changedStart=true;
-                }
-            }
+            if(!m_isPracticeMode&&route()){f->resetting=false;return;}
+            if(!m_isPracticeMode&&lockedHere()){
+                auto const& t=*r.drill.target;auto* p=findStart(t.start);auto& known=db().starts[f->key];auto it=known.find(t.start);
+                if(!p||it==known.end()||it->second.exempt){cancelDrill();alert("Coach: start unavailable","Drill cancelled. Register or relink your StartPos copy.");}
+                else {m_isTestMode=true;if(m_startPosObject!=p){setStartPosObject(p);changedStart=true;}f->armed=true;r.drill.resetAttempt();}
+            }else f->armed=false;
         }
-        PlayLayer::resetLevel();
-        if(changedStart)startMusic();
-        f->resetting=false;f->ended=false;f->tracking=false;f->pending=false;f->drill.resetAttempt();
+        PlayLayer::resetLevel();if(changedStart)startMusic();
+        f->resetting=false;f->ended=false;f->tracking=false;
     }
     void startTracking(){
         auto f=m_fields.self();if(!f->ready||!enabled()||m_isPracticeMode||!classic()||!m_player1)return;
         f->attemptStart=spid(m_startPosObject);f->from=m_startPosObject?percent():0.;f->furthest=f->from;f->tracking=true;
-        if(m_startPosObject){auto& s=db().starts[f->key][f->attemptStart];if(s.id.empty()){s.id=f->attemptStart;s.percent=f->from;save();}}
+        if(m_startPosObject&&copy()){auto& s=db().starts[f->key][f->attemptStart];if(s.id.empty()){s.id=f->attemptStart;s.percent=f->from;save();}else f->from=s.percent;}
     }
     void finishAttempt(double p,bool died){
         auto f=m_fields.self();if(!f->ready||!f->tracking||f->ended||!enabled()||m_isPracticeMode)return;
-        f->ended=true;f->furthest=std::max(f->furthest,p);
-        // Unlinked startpos runs are not mistaken for full runs.
-        bool isCopy=copy();if(!isCopy && f->attemptStart!="zero")return;
-        group().stats.record(f->from,died?p:100.,died,isCopy);save();
-        bool had=bool(f->drill.target);
-        if(had){if(f->drill.finish(f->attemptStart))f->freeAttempts=0;}
-        else if(isCopy&&!f->autoSuppressed&&forceEnabled()){
-            ++f->freeAttempts;
-            if(f->freeAttempts>=Mod::get()->getSettingValue<int64_t>("attempts-between-drills"))queueTraining();
+        f->ended=true;f->furthest=std::max(f->furthest,p);bool isCopy=copy();if(!isCopy&&f->attemptStart!="zero")return;
+        group().stats.record(f->from,died?p:100.,died,isCopy);save();auto& r=session();
+        if(lockedHere()&&f->armed){if(died)r.drill.finish(f->attemptStart);return;}
+        if(r.drill.target||r.returnMain||r.suppressed||!forceEnabled()||(!isCopy&&!linkedMain())||!died)return;
+        auto& count=isCopy?r.copyAttempts:r.mainAttempts;++count;
+        if(count>=Mod::get()->getSettingValue<int64_t>("attempts-between-drills")){
+            if(queueTraining()){if(!isCopy)route();}else count=0;
         }
     }
     void updateHud(){
-        auto f=m_fields.self();if(!f->hud)return;f->hud->setVisible(enabled()&&Mod::get()->getSettingValue<bool>("show-hud"));
-        if(!f->hud->isVisible())return;
-        std::string msg;
-        if(auto const& t=f->drill.target){msg=fmt::format("{} {:.1f} -> {:.0f}% | {}/{}",f->pending?"NEXT DRILL":"DRILL",t->from,t->goal,f->drill.successes,t->required);f->hud->setColor({255,195,105});}
+        auto f=m_fields.self();if(!f->hud)return;
+        f->hud->setVisible(enabled()&&Mod::get()->getSettingValue<bool>("show-hud")&&(copy()||Mod::get()->getSettingValue<bool>("show-main-hud")));
+        if(!f->hud->isVisible())return;auto& r=session();std::string msg;
+        if(auto const& t=r.drill.target){msg=fmt::format("{} {:.1f} -> {:.0f}% | {}/{} last {} | streak {}/{}",f->armed?"DRILL":"NEXT DRILL",t->from,t->goal,r.drill.successes,t->required,t->window,r.drill.streak,t->streakRequired);f->hud->setColor({255,195,105});}
         else {msg=copy()?"Coach: linked copy":"Coach: tracking main";f->hud->setColor({160,235,200});}
         if(msg!=f->lastHud){f->hud->setString(msg.c_str());f->lastHud=msg;}
     }
     void postUpdate(float dt){
-        PlayLayer::postUpdate(dt);auto f=m_fields.self();if(!f->ready)return;
-        if(!enabled()||m_isPracticeMode){f->tracking=false;cancelDrill();updateHud();return;}
+        PlayLayer::postUpdate(dt);auto f=m_fields.self();if(!f->ready||f->transition)return;
+        if(!enabled()||!forceEnabled()){if(!forceEnabled()&&(session().drill.target||session().returnMain))cancelDrill();if(!enabled()){f->tracking=false;updateHud();return;}}
+        if(m_isPracticeMode){f->tracking=false;f->armed=false;updateHud();return;}
+        auto& r=session();
+        if(route())return;
+        if(lockedHere()&&(!f->armed||spid(m_startPosObject)!=r.drill.target->start)){
+            // A StartPos Switcher change cannot count as a valid rep at a different start.
+            deferReset();return;
+        }
         if(!f->tracking&&!f->ended&&m_player1&&!m_player1->m_isDead)startTracking();
         if(f->tracking&&!f->ended&&m_player1&&!m_player1->m_isDead){
             if(spid(m_startPosObject)!=f->attemptStart){f->tracking=false;startTracking();}
             double p=percent();f->furthest=std::max(f->furthest,p);
-            if(!f->pending&&f->drill.observe(f->attemptStart,p))f->freeAttempts=0;
+            if(lockedHere()&&f->armed&&r.drill.target->goal<100.&&p>=r.drill.target->goal&&!r.drill.counted){
+                auto goal=r.drill.target->goal;bool complete=r.drill.observe(f->attemptStart,p);
+                if(r.drill.counted){f->ended=true;group().stats.record(f->from,goal,false,true);save();if(complete)completedDrill();else deferReset();return;}
+            }
         }
         updateHud();
     }
     void destroyPlayer(PlayerObject* player,GameObject* object){
-        auto f=m_fields.self();double p=f->ready?percent():0.;
-        bool wasDead=player&&player->m_isDead;
+        auto f=m_fields.self();double p=f->ready?percent():0.;bool wasDead=player&&player->m_isDead;
         PlayLayer::destroyPlayer(player,object);
-        if(f->ready&&object!=m_anticheatSpike&&!wasDead&&player&&player->m_isDead){
-            if(!f->tracking&&!f->ended)startTracking();
-            finishAttempt(p,true);
-        }
+        if(f->ready&&!f->transition&&object!=m_anticheatSpike&&!wasDead&&player&&player->m_isDead){if(!f->tracking&&!f->ended)startTracking();finishAttempt(p,true);}
     }
     void levelComplete(){
-        auto f=m_fields.self();if(f->ready&&f->tracking&&!m_isPracticeMode){if(f->drill.observe(f->attemptStart,100.))f->freeAttempts=0;finishAttempt(100.,false);}
-        PlayLayer::levelComplete();
+        auto f=m_fields.self();if(f->ready&&f->tracking&&!m_isPracticeMode){
+            if(lockedHere()&&f->armed&&f->attemptStart==session().drill.target->start){auto& r=session();bool done=r.drill.observe(f->attemptStart,100.);finishAttempt(100.,false);if(done){if(completedDrill())return;}else if(go(m_level))return;}
+            finishAttempt(100.,false);
+        }PlayLayer::levelComplete();
     }
-    void markMain(){auto f=m_fields.self();if(!f->ready)return; if(copy()){alert("Adaptive Coach","This level is already a linked copy. Unlink it first.");return;}db().selectedMain=f->key;group().name=f->name;save();alert("Main selected",f->name+"\nOpen your startpos copy, pause, and choose Link copy.");}
-    void linkCopy(){auto f=m_fields.self();if(!f->ready)return;auto& s=db();if(s.selectedMain.empty()||s.selectedMain==f->key||f->objects.empty()||s.isCopy(s.selectedMain)){alert("Cannot link","Select the original first. Then open a separate level containing StartPos objects.");return;}cancelDrill();f->tracking=false;f->ended=true;s.links[f->key]=s.selectedMain;save();alert("Copy linked","Stats now go to "+group().name+". Use StartPos Switcher to visit each start once. Restart to track the next attempt.");}
-    void unlinkCopy(){if(!copy()){alert("Adaptive Coach","This is not a linked copy.");return;}cancelDrill();m_fields->tracking=false;m_fields->ended=true;db().links.erase(m_fields->key);save();alert("Copy unlinked","Shared history stays with the original level. Restart to track independently.");}
-    void exemption(){auto f=m_fields.self();if(!copy()||!m_startPosObject){alert("Adaptive Coach","Switch to a real StartPos in a linked copy first.");return;}auto id=spid(m_startPosObject);auto& known=db().starts[f->key];auto it=known.find(id);if(it==known.end()){alert("Adaptive Coach","Resume briefly so the coach can register this start, then pause again.");return;}it->second.exempt=!it->second.exempt;if(it->second.exempt&&f->drill.target&&f->drill.target->start==id)cancelDrill();save();alert("StartPos exemption",fmt::format("{:.1f}%: {}",it->second.percent,it->second.exempt?"Do not force train":"Eligible for forced drills"));}
-    void manualTrain(){if(queueTraining())alert("Drill queued","Resume and restart, or die. The next reset will select the target StartPos.");else alert("No drill queued","Requires a linked copy, enabled forced training, a known eligible StartPos, and enough death data. An existing drill may already be active.");}
-    void skip(){auto f=m_fields.self();cancelDrill();f->autoSuppressed=!f->autoSuppressed;alert("Training lock",f->autoSuppressed?"Released. Automatic drills suspended until you toggle this again or re-enter the level.":"Automatic drills enabled again.");}
+    void markMain(){auto f=m_fields.self();if(!f->ready)return;if(copy()||!f->objects.empty()){alert("Adaptive Coach","Select the real original without StartPos objects.");return;}db().selectedMain=f->key;originals()[f->key]=m_level;Mod::get()->setSavedValue("original-id-"+f->key,m_level->m_levelID.value());group().name=f->name;save();alert("Main selected",f->name+"\nOpen your StartPos copy and choose Link copy.");}
+    void linkCopy(){auto f=m_fields.self();auto& s=db();if(!f->ready||s.selectedMain.empty()||s.selectedMain==f->key||f->objects.empty()||s.isCopy(s.selectedMain)){alert("Cannot link","Select the original first, then a separate level with StartPos objects.");return;}cancelDrill();f->tracking=false;f->ended=true;s.links[f->key]=s.selectedMain;save();alert("Copy linked","Stats go to "+group().name+". Visit each StartPos once, then open the main level.");}
+    void unlinkCopy(){if(!copy()){alert("Adaptive Coach","This is not a linked copy.");return;}cancelDrill();m_fields->tracking=false;m_fields->ended=true;db().links.erase(m_fields->key);save();alert("Copy unlinked","Shared history stays with the original.");}
+    void exemption(){auto f=m_fields.self();if(!copy()||!m_startPosObject){alert("Adaptive Coach","Switch to a real StartPos in a linked copy first.");return;}auto id=spid(m_startPosObject);auto& known=db().starts[f->key];auto it=known.find(id);if(it==known.end()){alert("Adaptive Coach","Resume briefly to register this start, then pause.");return;}it->second.exempt=!it->second.exempt;if(it->second.exempt&&lockedHere()&&session().drill.target->start==id)cancelDrill();save();alert("StartPos exemption",fmt::format("{:.1f}%: {}",it->second.percent,it->second.exempt?"Do not force train":"Eligible for forced drills"));}
+    void manualTrain(){if(queueTraining()){alert("Drill queued","Resume to begin the mandatory drill.");}else alert("No drill queued","Requires linked levels, known eligible starts, enough death data and access to the original. Open the original once if necessary.");}
+    void skip(){auto& r=session();bool active=r.drill.target||r.returnMain;cancelDrill();if(active)r.suppressed=true;else r.suppressed=!r.suppressed;alert("Training lock",r.suppressed?"Released. Automatic drills paused for this profile until toggled again or GD is restarted.":"Automatic drills enabled again.");}
     void status(){
-        auto f=m_fields.self();auto const& g=group();auto hs=coach::hotspots(g.stats);std::string text=fmt::format("Profile: {}\n{} | Main: {} / Copy: {} attempts\n",g.name,copy()?"Linked copy":"Main or unlinked",g.stats.mainAttempts,g.stats.copyAttempts);
+        auto f=m_fields.self();auto const& g=group();auto& r=session();auto hs=coach::hotspots(g.stats);std::string text=fmt::format("Profile: {}\n{} | Main: {} / Copy: {} attempts\n",g.name,copy()?"Linked copy":"Main or unlinked",g.stats.mainAttempts,g.stats.copyAttempts);
         text+="Weakest sections (smoothed death risk):\n";if(hs.empty())text+="Collect more attempts.\n";
         for(size_t i=0;i<std::min<size_t>(3,hs.size());++i){auto const& h=hs[i];text+=fmt::format("{}%: {:.0f}% risk ({}/{} deaths)\n",h.bin,h.risk*100,h.deaths,h.reached);}
-        if(copy()) {auto ss=available();text+=fmt::format("Known starts: {}/{}\n",ss.size(),f->objects.size());if(m_startPosObject){auto id=spid(m_startPosObject);for(auto const& s:ss)if(s.id==id)text+=fmt::format("Current {:.1f}%: {}\n",s.percent,s.exempt?"EXEMPT":"eligible");}if(auto t=recommendation())text+=fmt::format("Recommended: {:.1f} -> {:.0f}%\n",t->from,t->goal);}
-        if(auto const& t=f->drill.target)text+=fmt::format("LOCK: {:.1f} -> {:.0f}% ({}/{})\n",t->from,t->goal,f->drill.successes,t->required);
-        alert("Adaptive Coach",text);
+        if(copy()){auto ss=available(f->key);text+=fmt::format("Known starts: {}/{}\n",ss.size(),f->objects.size());}
+        if(auto const& t=r.drill.target)text+=fmt::format("LOCK: {:.1f} -> {:.0f}%\nPasses {}/{} in last {} | streak {}/{}\n",t->from,t->goal,r.drill.successes,t->required,t->window,r.drill.streak,t->streakRequired);
+        else if(auto t=recommendation())text+=fmt::format("Recommended: {:.1f} -> {:.0f}%\n",t->second.from,t->second.goal);
+        text+=fmt::format("Main deaths since drill: {} | Auto: {}",r.mainAttempts,r.suppressed?"OFF":"ON");alert("Adaptive Coach",text);
     }
 };
 class $modify(CoachPause,PauseLayer){

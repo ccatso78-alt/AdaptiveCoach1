@@ -1,1 +1,3 @@
-PASS: conditional exposure, hotspot ranking, exemptions, decay, drill completion, cap, and persistence
+PASS: hotspot ranking, exemptions, late-game finish, decay, rolling consistency, streak, cross-scene session state, AC1 compatibility
+
+Windows integration: not compiled or tested in this environment.
