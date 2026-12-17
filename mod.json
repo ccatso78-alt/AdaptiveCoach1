@@ -1,0 +1,15 @@
+{
+  "geode": "5.11.2",
+  "gd": { "win": "2.2081" },
+  "id": "adaptivecoach.training",
+  "name": "Adaptive Coach",
+  "version": "v0.1.0",
+  "developer": "Adaptive Coach",
+  "description": "Local adaptive death analysis and forced StartPos practice for classic levels.",
+  "settings": {
+    "enabled": { "name": "Enable coach", "type": "bool", "default": true },
+    "force-training": { "name": "Force training on linked copies", "type": "bool", "default": true },
+    "attempts-between-drills": { "name": "Free attempts between drills", "type": "int", "default": 10, "min": 3, "max": 50 },
+    "show-hud": { "name": "Show coach HUD", "type": "bool", "default": true }
+  }
+}
